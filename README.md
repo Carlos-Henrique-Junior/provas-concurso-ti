@@ -19,7 +19,9 @@ Este projeto automatiza duas tarefas essenciais para quem está se preparando pa
 provas-concurso-ti/
 │
 ├── main.py                  # Crawler — baixa as provas do PCI Concursos
-├── Organizar_Pdf_Provas_TI.py  # Organizador — separa PDFs por conteúdo
+├── organizar_provas.py      # Organizador — separa PDFs por conteúdo
+├── tests/                   # Testes (pytest)
+├── requirements.txt
 ├── .gitignore
 └── README.md
 ```
@@ -38,7 +40,7 @@ cd provas-concurso-ti
 ### 2. Instale as dependências
 
 ```bash
-pip install requests beautifulsoup4 pymupdf
+pip install -r requirements.txt
 ```
 
 ### 3. Baixe as provas
@@ -52,7 +54,7 @@ As provas serão salvas em `PROVAS_TI_BRASIL/` separadas por categoria.
 ### 4. Organize os PDFs por conteúdo
 
 ```bash
-python Organizar_Pdf_Provas_TI.py
+python organizar_provas.py
 ```
 
 Os PDFs serão copiados para `PROVAS_ORGANIZADAS/` com a seguinte estrutura:
@@ -88,7 +90,7 @@ PROVAS_ORGANIZADAS/
 - Separa provas do Bonsucesso/EBSERH com prioridade
 - Log completo salvo em `download_log.txt`
 
-### `Organizar_Pdf_Provas_TI.py` — Organizador
+### `organizar_provas.py` — Organizador
 - Lê o conteúdo interno de cada PDF com PyMuPDF
 - Classifica por palavras-chave (funciona offline)
 - Suporte opcional a IA (Google Gemini) para classificação mais precisa
@@ -103,11 +105,13 @@ PROVAS_ORGANIZADAS/
 Para ativar classificação ainda mais precisa com Google Gemini (gratuito):
 
 1. Acesse [aistudio.google.com](https://aistudio.google.com/app/apikey) e gere uma chave grátis
-2. No arquivo `Organizar_Pdf_Provas_TI.py`, configure:
+2. Defina a variável de ambiente `GEMINI_API_KEY`:
 
-```python
-GEMINI_API_KEY = "sua-chave-aqui"
+```bash
+export GEMINI_API_KEY="sua-chave-aqui"
 ```
+
+> Alternativa: edite `GEMINI_API_KEY` diretamente em `organizar_provas.py`.
 
 ---
 

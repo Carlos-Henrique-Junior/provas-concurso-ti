@@ -3,17 +3,19 @@
 ║   CRAWLER DE PROVAS TI — HOSPITAL BONSUCESSO / EBSERH   ║
 ║   URLs corrigidas com base na estrutura real do site    ║
 ╚══════════════════════════════════════════════════════════╝
-Uso: python crawler_provas_ti.py
+Uso: python main.py
 """
+
+import logging
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
-import os
-import re
-import time
-import logging
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urljoin
 
 # ─────────────────────────────────────────────────────────
 #  CATEGORIAS DE PROVAS TI — URLs REAIS DO SITE
@@ -90,21 +92,7 @@ PASTA_OUTROS = "5_Outros"
 # ─────────────────────────────────────────────────────────
 #  SETUP
 # ─────────────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("download_log.txt", encoding="utf-8"),
-    ],
-)
 log = logging.getLogger(__name__)
-
-# Cria pastas
-for p in PASTAS:
-    os.makedirs(os.path.join(PASTA_RAIZ, p["pasta"]), exist_ok=True)
-os.makedirs(os.path.join(PASTA_RAIZ, PASTA_OUTROS), exist_ok=True)
 
 session = requests.Session()
 session.headers.update({
@@ -116,8 +104,27 @@ session.headers.update({
     "Accept-Language": "pt-BR,pt;q=0.9",
 })
 
+lock = threading.Lock()
 urls_vistas = set()
 nomes_baixados = set()
+
+
+def configurar_logging():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler("download_log.txt", encoding="utf-8"),
+        ],
+    )
+
+
+def criar_pastas():
+    for p in PASTAS:
+        os.makedirs(os.path.join(PASTA_RAIZ, p["pasta"]), exist_ok=True)
+    os.makedirs(os.path.join(PASTA_RAIZ, PASTA_OUTROS), exist_ok=True)
 
 
 # ─────────────────────────────────────────────────────────
@@ -144,7 +151,14 @@ def get_retry(url, stream=False, timeout=20):
             r = session.get(url, stream=stream, timeout=timeout)
             r.raise_for_status()
             return r
-        except Exception as e:
+        except requests.RequestException as e:
+            # 404 é determinístico: não adianta tentar de novo
+            if (
+                isinstance(e, requests.HTTPError)
+                and e.response is not None
+                and e.response.status_code == 404
+            ):
+                raise
             if tentativa == MAX_RETRIES:
                 raise
             espera = 2 ** tentativa
@@ -160,14 +174,19 @@ def baixar_pdf(url, nome_bonito):
     pasta_cat, emoji = classificar(nome_bonito)
     nome_arquivo = limpar_nome(nome_bonito) + ".pdf"
 
-    if nome_arquivo in nomes_baixados:
-        return "ja_existe"
-    nomes_baixados.add(nome_arquivo)
+    with lock:
+        if nome_arquivo in nomes_baixados:
+            return "ja_existe"
+        nomes_baixados.add(nome_arquivo)
 
     caminho = os.path.join(PASTA_RAIZ, pasta_cat, nome_arquivo)
 
     if os.path.exists(caminho):
         return "ja_existe"
+
+    # Baixa em .part e só publica no final: evita arquivo parcial
+    # ser tratado como "ja_existe" em execuções futuras
+    caminho_parcial = caminho + ".part"
 
     try:
         r = get_retry(url, stream=True, timeout=30)
@@ -175,10 +194,12 @@ def baixar_pdf(url, nome_bonito):
         if "html" in ct:
             return "nao_pdf"
 
-        with open(caminho, "wb") as f:
+        with open(caminho_parcial, "wb") as f:
             for chunk in r.iter_content(chunk_size=512 * 1024):
                 if chunk:
                     f.write(chunk)
+
+        os.replace(caminho_parcial, caminho)
 
         tamanho = os.path.getsize(caminho)
         if tamanho < 3000:
@@ -189,8 +210,10 @@ def baixar_pdf(url, nome_bonito):
         log.info(f"  {emoji} [{kb:>5} KB] [{pasta_cat}] {nome_bonito[:65]}")
         return "ok"
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — worker isolado: nunca derruba a execução
         log.error(f"  ERRO: {nome_bonito[:60]} | {e}")
+        if os.path.exists(caminho_parcial):
+            os.remove(caminho_parcial)
         if os.path.exists(caminho):
             os.remove(caminho)
         return "erro"
@@ -200,6 +223,17 @@ def baixar_pdf(url, nome_bonito):
 #  EXTRAI PDFs DE UMA PÁGINA DE CONCURSO ESPECÍFICO
 #  Ex: /provas/download/analista-ti-tcu-cespe-2024
 # ─────────────────────────────────────────────────────────
+
+def resolver_url(href, url_base):
+    """Converte um href do HTML em URL absoluta."""
+    if href.startswith("//"):
+        return "https:" + href
+    if href.startswith("/"):
+        return BASE_URL + href
+    if href.startswith("http"):
+        return href
+    return urljoin(url_base, href)
+
 
 def extrair_pdfs_do_concurso(url_concurso):
     try:
@@ -215,18 +249,11 @@ def extrair_pdfs_do_concurso(url_concurso):
             if ".pdf" not in href.lower():
                 continue
 
-            if href.startswith("//"):
-                url_final = "https:" + href
-            elif href.startswith("/"):
-                url_final = BASE_URL + href
-            elif href.startswith("http"):
-                url_final = href
-            else:
-                url_final = urljoin(url_concurso, href)
-
-            if url_final in urls_vistas:
-                continue
-            urls_vistas.add(url_final)
+            url_final = resolver_url(href, url_concurso)
+            with lock:
+                if url_final in urls_vistas:
+                    continue
+                urls_vistas.add(url_final)
 
             # Só pega links de "Baixar" (não "Ver")
             texto = a.get_text(" ", strip=True)
@@ -240,22 +267,18 @@ def extrair_pdfs_do_concurso(url_concurso):
                 href = a["href"]
                 if ".pdf" not in href.lower():
                     continue
-                if href.startswith("/"):
-                    url_final = BASE_URL + href
-                elif href.startswith("http"):
-                    url_final = href
-                else:
-                    continue
-                if url_final in urls_vistas:
-                    continue
-                urls_vistas.add(url_final)
+                url_final = resolver_url(href, url_concurso)
+                with lock:
+                    if url_final in urls_vistas:
+                        continue
+                    urls_vistas.add(url_final)
                 texto = a.get_text(" ", strip=True) or "arquivo"
                 nome = f"{titulo} - {texto}"
                 encontrados.append((url_final, nome))
 
         return encontrados
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — worker isolado: nunca derruba a execução
         log.warning(f"  Falha ao ler: {url_concurso[:70]} | {e}")
         return []
 
@@ -299,11 +322,14 @@ def varrer_categoria(slug, max_pag, descricao):
 
             time.sleep(DELAY_PAGINAS)
 
-        except Exception as e:
+        except requests.HTTPError as e:
             # 404 significa que acabaram as páginas
-            if "404" in str(e) or "Not Found" in str(e):
+            if e.response is not None and e.response.status_code == 404:
                 log.info(f"  [{descricao}] Fim na pag {p} (404).")
                 break
+            log.error(f"  [{descricao}] Erro pag {p}: {e}")
+            time.sleep(2)
+        except Exception as e:  # noqa: BLE001 — mantém a varredura resiliente
             log.error(f"  [{descricao}] Erro pag {p}: {e}")
             time.sleep(2)
 
@@ -315,6 +341,9 @@ def varrer_categoria(slug, max_pag, descricao):
 # ─────────────────────────────────────────────────────────
 
 def main():
+    configurar_logging()
+    criar_pastas()
+
     log.info("=" * 60)
     log.info("  CRAWLER PROVAS TI - BONSUCESSO / EBSERH")
     log.info("=" * 60)

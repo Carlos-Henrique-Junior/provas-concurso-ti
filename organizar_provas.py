@@ -5,24 +5,24 @@
 ╚══════════════════════════════════════════════════════════════════╝
 
 INSTALAÇÃO (rode uma vez):
-    pip install pymupdf google-generativeai
+    pip install -r requirements.txt
 
 USO:
     1. Coloque todos os seus PDFs em uma pasta
     2. Edite PASTA_ORIGEM abaixo com o caminho da sua pasta
-    3. Execute: python organizar_pdfs.py
+    3. Execute: python organizar_provas.py
 
 Os PDFs serão COPIADOS (não movidos) para subpastas organizadas.
 """
 
+import importlib.util
+import logging
 import os
 import re
-import json
 import shutil
-import logging
 import time
-from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 # ──────────────────────────────────────────────
 #  ⚙️  CONFIGURAÇÕES — EDITE AQUI
@@ -34,9 +34,10 @@ PASTA_ORIGEM  = r"PROVAS_TI_BRASIL"
 # Pasta de destino organizada (será criada automaticamente)
 PASTA_DESTINO = r"PROVAS_ORGANIZADAS"
 
-# Sua chave de API do Google Gemini (gratuita em aistudio.google.com)
+# Chave de API do Google Gemini (gratuita em aistudio.google.com)
+# Defina a variável de ambiente GEMINI_API_KEY ou edite aqui
 # Deixe vazio "" para usar classificação apenas por nome de arquivo (sem IA)
-GEMINI_API_KEY = ""
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 # Quantos PDFs processar em paralelo
 WORKERS = 4
@@ -161,21 +162,25 @@ PASTA_OUTROS = "📦 Outros"
 # ──────────────────────────────────────────────
 #  SETUP DE LOG
 # ──────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("organizar_log.txt", encoding="utf-8"),
-    ],
-)
 log = logging.getLogger(__name__)
 
-# Cria pastas de destino
-for nome_pasta in list(CATEGORIAS.keys()) + [PASTA_OUTROS]:
-    pasta_limpa = re.sub(r'[\\/*?:"<>|]', "", nome_pasta).strip()
-    os.makedirs(os.path.join(PASTA_DESTINO, pasta_limpa), exist_ok=True)
+
+def configurar_logging():
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler("organizar_log.txt", encoding="utf-8"),
+        ],
+    )
+
+
+def criar_pastas_destino():
+    for nome_pasta in list(CATEGORIAS) + [PASTA_OUTROS]:
+        pasta_limpa = re.sub(r'[\\/*?:"<>|]', "", nome_pasta).strip()
+        os.makedirs(os.path.join(PASTA_DESTINO, pasta_limpa), exist_ok=True)
 
 
 # ──────────────────────────────────────────────
@@ -194,7 +199,7 @@ def extrair_texto_pdf(caminho_pdf, max_chars=MAX_CHARS_PDF):
                 break
         doc.close()
         return texto[:max_chars]
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — PDF corrompido não deve derrubar o lote
         log.warning(f"  Não conseguiu extrair texto de {Path(caminho_pdf).name}: {e}")
         return ""
 
@@ -236,7 +241,7 @@ def iniciar_gemini():
         gemini_model = genai.GenerativeModel("gemini-1.5-flash")
         log.info("  ✅ Google Gemini conectado — usando classificação por IA")
         return True
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — IA indisponível cai para keywords
         log.warning(f"  ⚠ Gemini não disponível: {e} — usando keywords")
         return False
 
@@ -246,7 +251,7 @@ def classificar_com_ia(texto, nome_arquivo):
     if not gemini_model:
         return None
 
-    categorias_lista = "\n".join(f"- {c}" for c in CATEGORIAS.keys())
+    categorias_lista = "\n".join(f"- {c}" for c in CATEGORIAS)
     prompt = f"""Você é um assistente que classifica provas de concurso público na área de TI.
 
 Nome do arquivo: {nome_arquivo}
@@ -263,16 +268,16 @@ Se o conteúdo não se encaixar em nenhuma, responda: {PASTA_OUTROS}"""
 
     try:
         resp = gemini_model.generate_content(prompt)
-        categoria_ia = resp.text.strip().strip('"').strip("'")
+        categoria_ia = (resp.text or "").strip().strip('"').strip("'")
 
         # Valida se a categoria existe
-        todas = list(CATEGORIAS.keys()) + [PASTA_OUTROS]
+        todas = list(CATEGORIAS) + [PASTA_OUTROS]
         for cat in todas:
             if cat.lower() in categoria_ia.lower() or categoria_ia.lower() in cat.lower():
                 return cat
 
         return None  # Não reconheceu — fallback para keywords
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — falha da IA cai para keywords
         log.warning(f"  IA falhou para {nome_arquivo}: {e}")
         time.sleep(2)
         return None
@@ -300,28 +305,28 @@ def processar_pdf(caminho_pdf):
             categoria, detalhe = classificar_por_keywords(texto, nome)
             metodo = f"keywords ({detalhe})"
 
-        # 3. Define destino
+        # 3. Define destino (garante que a pasta exista)
         pasta_cat_limpa = re.sub(r'[\\/*?:"<>|]', "", categoria).strip()
         destino_dir = os.path.join(PASTA_DESTINO, pasta_cat_limpa)
+        os.makedirs(destino_dir, exist_ok=True)
         destino_arquivo = os.path.join(destino_dir, nome)
 
-        # Evita sobrescrever se já existe com mesmo nome
+        # Evita sobrescrever: busca o próximo sufixo _dup disponível
         if os.path.exists(destino_arquivo):
             base, ext = os.path.splitext(nome)
-            destino_arquivo = os.path.join(destino_dir, f"{base}_dup{ext}")
+            n = 1
+            while os.path.exists(destino_arquivo):
+                sufixo = "" if n == 1 else str(n)
+                destino_arquivo = os.path.join(destino_dir, f"{base}_dup{sufixo}{ext}")
+                n += 1
 
         # 4. Copia (não move — original fica intacto)
         shutil.copy2(caminho_pdf, destino_arquivo)
 
-        emoji = next((c["emoji"] for c in [
-            {"pasta": k, "emoji": k.split()[0]}
-            for k in CATEGORIAS
-        ] if c["pasta"] == categoria), "📦")
-
         log.info(f"  ✅ [{metodo}] {nome[:50]} → {pasta_cat_limpa}")
         return "ok", categoria
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — worker isolado: nunca derruba a execução
         log.error(f"  ❌ ERRO em {nome}: {e}")
         return "erro", ""
 
@@ -344,6 +349,9 @@ def coletar_pdfs(pasta_raiz):
 # ──────────────────────────────────────────────
 
 def main():
+    configurar_logging()
+    criar_pastas_destino()
+
     log.info("=" * 60)
     log.info("  ORGANIZADOR DE PDFs POR CONTEÚDO")
     log.info("=" * 60)
@@ -352,10 +360,9 @@ def main():
     log.info("")
 
     # Verifica se PyMuPDF está instalado
-    try:
-        import fitz
+    if importlib.util.find_spec("fitz") is not None:
         log.info("  ✅ PyMuPDF instalado — extração de texto ativada")
-    except ImportError:
+    else:
         log.error("  ❌ PyMuPDF não encontrado!")
         log.error("     Instale com: pip install pymupdf")
         log.error("     Continuando apenas com classificação por nome de arquivo...")
@@ -373,7 +380,7 @@ def main():
 
     if not pdfs:
         log.error(f"  ❌ Nenhum PDF encontrado em '{PASTA_ORIGEM}'")
-        log.error(f"     Verifique se o caminho está correto no topo do script.")
+        log.error("     Verifique se o caminho está correto no topo do script.")
         return
 
     log.info(f"  📦 {len(pdfs)} PDFs encontrados\n")
@@ -401,7 +408,7 @@ def main():
     log.info("  ✅ CONCLUÍDO!")
     log.info(f"  PDFs processados : {resultados['ok']}")
     log.info(f"  Erros            : {resultados['erro']}")
-    log.info(f"\n  📊 Distribuição por categoria:")
+    log.info("\n  📊 Distribuição por categoria:")
     for cat, qtd in sorted(contagem_cat.items(), key=lambda x: -x[1]):
         pasta_limpa = re.sub(r'[\\/*?:"<>|]', "", cat).strip()
         log.info(f"    {pasta_limpa}: {qtd} PDFs")
