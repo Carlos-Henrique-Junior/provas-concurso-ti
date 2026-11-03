@@ -1,0 +1,21 @@
+# Pastas de downloads de provas
+PROVAS_TI_BRASIL/
+PROVAS_ORGANIZADAS/
+provas_ti_hospital/
+
+# Logs
+download_log.txt
+organizar_log.txt
+*.log
+
+# Downloads parciais
+*.part
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.env
+
+# pytest
+.pytest_cache/
